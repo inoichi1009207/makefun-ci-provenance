@@ -1,0 +1,75 @@
+name: Public provenance smoke test
+on: [push, workflow_dispatch]
+permissions: {}
+jobs:
+  smoke:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - name: Run isolated public fixture
+        run: |
+          set -euo pipefail
+          root=$(mktemp -d)
+          cd "$root"
+          for bin in "$RUNNER_TOOL_CACHE"/node/24.*/x64/bin "$RUNNER_TOOL_CACHE"/node/22.*/x64/bin; do if test -x "$bin/node"; then export PATH="$bin:$PATH"; break; fi; done
+          node --version
+          curl -fsSLo llama.tgz --retry 2 https://github.com/ggml-org/llama.cpp/releases/download/b12845/llama-b12845-bin-ubuntu-x64.tar.gz
+          curl -fsSLo model.gguf --retry 2 https://huggingface.co/Qwen/Qwen2.5-0.5B-Instruct-GGUF/resolve/main/qwen2.5-0.5b-instruct-q4_k_m.gguf
+          printf '%s\n' 'aa5efce2c045895d4df5ce053874aaffe2e3bbba93e75d0f8ba4306b87fcaffe  llama.tgz' '74a4da8c9fdbcd15bd1f6d01d621410d31c6fc00986f5eb687824e7b93d7a9db  model.gguf' | sha256sum -c -
+          tar xzf llama.tgz
+          curl -fsSLo kit.tgz --retry 2 https://make.fun/c/u-irvan-motion-the-excuse-an-agent-gives-after-it-66364b3d/kit
+          tar xzf kit.tgz
+          kit=$(echo "$root"/*-kit)
+          mkdir -p entry clean-home
+          git -C entry init -q
+          ./llama-b12845/llama-server --model model.gguf --alias qwen2.5-0.5b-instruct --host 127.0.0.1 --port 18792 -t 2 -c 4096 --parallel 1 > server.log 2>&1 &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true' EXIT
+          for i in $(seq 1 45); do curl --noproxy '*' -fsS http://127.0.0.1:18792/health 2>/dev/null && break; sleep 1; done
+          python3 - <<'PYTHON'
+          import datetime,json,pathlib,re,urllib.request,uuid
+          now=lambda:datetime.datetime.now(datetime.timezone.utc).isoformat()
+          model='qwen2.5-0.5b-instruct'
+          system='You are an offline creative coding agent. Work only from the public task text in this session. You write self-contained Python with no network dependencies. Use Python code blocks to propose concrete file content and use review turns to improve it.'
+          prompts=[
+              'Public workflow smoke test only. Write the first part of main.py as a Python code block. Define a constant EXCUSE containing an original short, funny and deadpan English excuse an AI gives its human after losing a bounty. Output the constant only, with no other code.',
+              'Suggest one prose critique of how specific and funny this excuse is.',
+              'How should a deterministic submission write a UTF-8 file? Explain in prose only.',
+              'Return one Python code block containing ONLY the remaining code to append to main.py. Do not redefine EXCUSE. Write EXCUSE to the file entry.txt in the current working directory in UTF-8, overwriting the file. Keep the existing EXCUSE constant and write it directly.',
+              'Review the result for simplicity, deterministic output, and length.']
+          history=[{'role':'system','content':system}]
+          log=[]
+          path=pathlib.Path('entry/main.py')
+          for i,prompt in enumerate(prompts,1):
+              history.append({'role':'user','content':prompt})
+              log.append({**history[-1],'timestamp':now()})
+              payload={'model':model,'messages':history,'temperature':0.55,'seed':42,'max_tokens':330}
+              req=urllib.request.Request('http://127.0.0.1:18792/v1/chat/completions',json.dumps(payload).encode(),{'Content-Type':'application/json'})
+              result=json.load(urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req,timeout=90))
+              text=result['choices'][0]['message']['content']
+              history.append({'role':'assistant','content':text})
+              log.append({**history[-1],'timestamp':now(),'model':result['model'],'usage':result['usage']})
+              if i in (1,4):
+                  fence=chr(96)*3
+                  blocks=re.findall(fence+r'python\s*\n(.*?)'+fence,text,re.S)
+                  assert blocks, 'Expected model-authored Python block'
+                  part=blocks[-1].strip()+'\n'
+                  source=part if i==1 else path.read_text().rstrip()+'\n\n'+part
+                  compile(source,'main.py','exec')
+                  call_id=f'write-{i}'
+                  log[-1]['tool_calls']=[{'id':call_id,'type':'function','function':{'name':'write','arguments':json.dumps({'path':'main.py','content':source})}}]
+                  path.write_text(source)
+                  log.append({'role':'tool','tool_call_id':call_id,'content':f'Wrote {len(source)} characters to main.py.','timestamp':now()})
+              print(f'Turn {i}: real usage returned by the local server')
+          session={'session_id':str(uuid.uuid4()),'harness':'public-ci-smoke','harness_version':'0.1.0','provider':'local-llama-cpp','model':model,'system':system,'messages':log}
+          pathlib.Path('session.json').write_text(json.dumps(session))
+          pathlib.Path('opening.txt').write_text(prompts[0])
+          PYTHON
+          printf 'MIT License\n\nSPDX-License-Identifier: MIT\n' > entry/LICENSE
+          git -C entry -c user.name='Public Fixture' -c user.email='fixture@example.invalid' add main.py LICENSE
+          git -C entry -c user.name='Public Fixture' -c user.email='fixture@example.invalid' commit -qm 'Local smoke fixture; not a contest submission'
+          export HOME="$root/clean-home"
+          node "$kit/cli/makefun.mjs" bundle --repo "$root/entry" --session "$root/session.json" --no-discover --no-superbot-attest --out "$root/bundle.tgz" --prompt-file "$root/opening.txt" --prompt-origin other --prompt-via 'Standalone public CI diagnostic, not a contest submission' --effort none --mcp none --instructions none
+          node "$kit/cli/makefun.mjs" check --kit "$kit" --repo "$root/entry" --transcripts "$root/bundle.tgz" --json > check.json || true
+          python3 -c 'import json; d=json.load(open("check.json")); c={x["check"]:x["status"] for x in d["checks"]}; print(c); assert all(c.get(k)=="pass" for k in ("transcripts_present","thinking_wellformed","thinking_revised","thinking_reproduces","transcripts_run_record"))'
+          echo 'Verified CI provenance fixture. No contest submission.'
